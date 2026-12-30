@@ -525,6 +525,9 @@ performance problem, because it didn't need to.
 | 6 | Usability — Docker, Python client, CLI | ✅ complete — all three verified on real hardware/live servers, not just written. 52 client-side tests (35 unit + 17 integration). See the phase section above in this document. |
 | 7 | Hardening — auth, rate limiting, TLS, scoped anomaly detection | ✅ complete — all four pieces verified live on real hardware. 88 Rust tests, 41 client-side tests. Four real bugs found and fixed during verification (a Docker healthcheck, a Compose merge-semantics gotcha, and two anomaly-detection statistical bugs), not assumed away. See the phase section above in this document. |
 | 8 | Architectural gaps — multi-collection, tombstone compaction, maybe gRPC | ✅ complete (except gRPC, deliberately deferred — no concrete need for it has come up) — tombstone compaction, multi-collection support (server + Python client + CLI), all verified live. 105 Rust tests, 52 Python client-side tests. Fully backward compatible — zero migration for existing deployments. See the phase section above in this document. |
+| 9 | Distance metrics — cosine and dot product alongside L2 | ✅ complete — per-index metric, 11 metric tests, brute-force path honors the metric. Dot product does not guarantee a vector is its own nearest neighbor (MIPS property, documented). |
+| 10 | Typed metadata — string/number/bool, numeric range filters (`gt/gte/lt/lte`) | ✅ complete — deliberate breaking on-disk format change (no production deployments). Python client and CLI updated. |
+| 11 | Scale investigation + metadata-partitioned filtering (`PARTITIONING_DESIGN.md`) | 🔶 in progress — 1M-scale investigation done (filter tax 6.6–12.6x vs 1.13–1.32x at 10K, root cause measured). Step 1 (data structure, insert/delete/build/compact wiring) ✅, step 2 (query routing) ✅, step 3 (further tests) partly done, step 4 (real 1M benchmark) not yet run. |
 
 ## Reducing benchmark noise on Windows
 
@@ -1538,3 +1541,177 @@ specifically). Not wired through the HTTP API until the core mechanism
 is built and proven at real 1M scale, same reasoning as every
 diagnostic-only function added throughout this investigation.
 
+## Status: Metadata-partitioned filtering, step 1 of 4 (complete)
+
+Step 1 of `PARTITIONING_DESIGN.md`: the data structure and
+insert/delete/compact wiring, no query routing yet.
+
+`PartitionConfig` and a minimal `Partition` struct (`{ hnsw,
+tombstoned }` -- deliberately not a full second `VectorIndex`, since a
+partition doesn't need its own `field_index` or per-record metadata
+storage) added to `VectorIndex`. Insert routes a record into its
+partition's sub-graph in addition to the existing global insert, which
+is unchanged. Delete tombstones in both. An update (re-insert of an
+existing id with a different partition value) correctly tombstones the
+old partition's node and creates a new one in the new partition.
+
+**A real design question resolved before writing code, not
+discovered after**: does `compact()` need its own partition-rebuild
+logic? No -- `compact()` already rebuilds via `scan_live()` +
+`VectorIndex::build()`, and `build()` is just a loop calling `insert()`
+per record. Getting `insert()`'s partition routing right means
+`build()` and therefore `compact()` are correct automatically, with
+zero separate compaction-specific code. Verified, not assumed: a
+dedicated test builds a `VectorIndex` directly with a partition key
+configured and confirms the resulting partitions match expectations
+exactly.
+
+**The gap this project has hit before, checked for directly this
+time**: `HnswParams` reuse across `compact()` needed its own dedicated
+fix and test earlier in this project
+(`compact_rebuilds_index_when_one_exists_using_previously_used_params`).
+The same shape of gap was possible here -- `Engine` forgetting
+`partition_key` across a rebuild and silently reverting to
+unpartitioned behavior. Fixed by tracking `partition_key` on `Engine`
+the same way `index_params` already is, and proven with a dedicated
+test (`compact_preserves_partition_key_across_rebuild_same_as_hnsw_params`)
+before considering this done, not assumed correct because the
+mechanism looks similar to the existing one.
+
+**Backward compatibility, proven not assumed**: `build()`/`empty()`'s
+signatures changed (new `Option<PartitionConfig>` parameter) --
+checked first that there was exactly one external call site
+(`engine.rs`) before making the change, then confirmed all 89
+pre-existing tests pass completely unmodified with `partition_key:
+None` passed through everywhere. The cardinality cap is a real,
+tested guarantee, not just documented intent: a dedicated test
+confirms a value beyond the cap is refused a partition but stays fully
+searchable via the existing global-index path -- no silent coverage
+gap.
+
+**8 new tests** (7 in `vector_index.rs` covering partition isolation,
+the field-absent case, cardinality-cap refusal, delete/update
+tombstoning in both structures, and direct `build()`-from-snapshot
+correctness; 1 at the `Engine` level proving the `compact()` +
+`partition_key` interaction end-to-end through the public API). **149
+Rust tests total.**
+
+**Not yet done, and not pretended to be**: query routing (step 2) --
+a filtered equality query on the partitioned field still uses the
+existing predicate-in-traversal path, unchanged, even when a matching
+partition already exists and contains exactly the right records. The
+whole point of this architecture -- eliminating the ~4x-visit cost the
+1M-scale investigation measured -- doesn't happen yet. That's next.
+
+
+### Partitioning step 2: query routing
+
+Equality filters on the configured partition field now route to that
+value's own sub-graph when the candidate set exceeds the brute-force
+threshold; everything else is unchanged. 6 new tests, 155 Rust tests
+passing (103 lib + 52 server). Routing recall is checked against exact
+brute force on a synthetic 16K set only. No 1M-scale number exists yet;
+step 4 (the real benchmark) decides whether this was worth building.
+`bench_neurastore` accepts a 7th positional argument `partition`.
+
+### Partitioning step 4, run 1 (SIFT-1M, ef_search=40, partition on `category`)
+
+Measured on the user's machine: filter tax **4.59x** (filtered p50 3.681ms
+vs unfiltered p50 0.802ms), down from 12.62x at the same ef_search without
+partitioning. Unfiltered recall@10 0.798 post-growth (earlier ef=40 run
+0.825; partitioning does not touch the global graph, but the shared RNG
+stream changed, so the graph differs slightly). Costs, stated plainly:
+HNSW build 3,834s vs 1,087-1,210s before (about 3.2-3.5x); streamed
+inserts 67.6 vec/sec vs 320-441 before (about 5-6x slower), with p99
+162ms and a 5.2s max. Results were still 4.59x, not near the 10K headline,
+because the first implementation built the full candidate list from
+`field_index` (about 250K ids per query) before routing. Routing now runs
+first, using the partition's own live count. Verified so far only by the
+test suite (103 lib tests) and an 80K-vector synthetic timing (routed
+0.305ms vs unfiltered 0.457ms). The 1M re-run has not happened yet.
+
+### Partitioning step 4, run 2 (routing before candidate-list build)
+
+Same command and dataset as run 1. Filtered p50 **1.873ms** (run 1: 3.681ms).
+Reported filter tax 0.57x (filtered 1.873ms / unfiltered 3.287ms), but that
+ratio is NOT a clean headline: the machine was visibly noisier this run
+(batched insert 13.6K vs 22.2K vec/s; unfiltered p50 drifted 1.158ms ->
+1.946ms -> 3.287ms across phases of one process, against 0.636-0.802ms in
+run 1, with p99s up to 83ms). The honest statement: the filtered path now
+costs about the same as or less than an unfiltered query (a partition graph
+is a quarter of the corpus; an 80K synthetic gave 0.67x), and the absolute
+filtered p50 halved between runs. The exact ratio needs a quiet-machine run.
+Filtered recall at 1M has NOT been measured (the bench reports unfiltered
+recall only), so recall of routed queries at scale is unproven.
+
+Write-path cost reproduced across both runs, so it is real and not noise:
+build 3,834s / 4,076s (vs 1,087-1,210s), streamed inserts 67.6 / 75.0
+vec/s (vs 320-441). An 80K-class synthetic shows partitioned insert at
+638 vec/s vs 1,564 unpartitioned (2.4x slower); the rest of the 1M gap is
+likely cache pressure and is unprofiled.
+
+### Partitioning step 4, runs 3 and 4: filtered recall measured (SIFT-1M, ef_search=40)
+
+First run of the filtered-recall check, back to back on the user's machine.
+
+| | No partitioning | Partitioned |
+|---|---|---|
+| Filtered p50 | 8.462ms | 0.649ms |
+| Unfiltered p50 | 0.553ms | 0.729ms |
+| Filter tax | 15.30x | 0.89x |
+| **Filtered recall@10** | **0.914** | **0.816** |
+| HNSW build | 1,273s | 4,240s (3.3x) |
+| Streamed inserts | 215 vec/s | 153.6 vec/s (1.4x slower) |
+
+Reading, stated plainly: at the same nominal ef_search the partitioned
+path is about 13x faster but 10 points lower in recall, so the two are not
+equivalent and 0.89x vs 15.30x overstates the win. The baseline's
+predicate-in-traversal search visits ~2,250 nodes per query (about 4x an
+ordinary search), which acts like a much higher effective ef. The
+partitioned path is an ordinary ef=40 search of a 250K-node graph, so its
+recall (0.816) tracks the unfiltered global recall at ef=40 (0.798).
+The fair comparison is latency at matched recall, which needs an
+ef_search sweep per configuration (bench arg 8). Not yet measured at 1M.
+
+Earlier "5x slower streamed inserts" (67.6 and 75.0 vec/s) was inflated by
+a noisy machine: the quiet back-to-back run shows 1.4x. The build slowdown
+is reproducible across three runs (3,834s / 4,076s / 4,240s vs 1,273s).
+
+### Partitioning step 4, runs 5 and 6: ef_search sweep (SIFT-1M)
+
+Filtered recall@10 (deterministic, trustworthy) at ef_search 40/100/200/400:
+
+| | 40 | 100 | 200 | 400 |
+|---|---|---|---|---|
+| No partitioning | 0.914 | 0.954 | 0.969 | 0.977 |
+| Partitioned (m=16, efc=64) | 0.816 | 0.882 | 0.906 | 0.913 |
+
+Partitioned recall plateaus near 0.91; the old path at ef=40 already matches
+that. Predicate-in-traversal at ef=E gathers E matches among ~4E visited
+nodes, so it behaves like a much larger effective ef. Partition-graph
+quality (efc=64) looks like the limiting factor, not search effort.
+
+The sweep's LATENCY columns from this run are not usable: baseline filtered
+p50 read 69/95/39/197ms (non-monotonic; the main-phase measurement of the
+same index was 10.1ms), and partitioned filtered p50 at ef=40 read 2.3ms vs
+0.64ms in the main phase. Causes: a loaded machine (baseline batched insert
+only 6.2K vec/s, one 12s insert stall), and the sweep interleaving filtered
+and unfiltered queries, which alternates between graphs and thrashes the
+cache (penalising the two-graph partitioned index most). The sweep now runs
+the two passes separately. Build times across partitioned runs: 3,834s /
+4,076s / 4,240s / 3,325s vs 1,087-1,273s unpartitioned (2.6-3.8x).
+
+New bench arg 9 (`m:efc`, e.g. `16:128`) sets partition sub-graph HNSW
+parameters to test the graph-quality hypothesis. Not yet run at 1M.
+
+### Partitioning step 4, run 7: partition graphs at ef_construction=200 (SIFT-1M)
+
+Filtered recall@10 at ef_search 40/100/200: 0.834 / 0.898 / 0.921 (efc=64:
+0.816 / 0.882 / 0.906), so a 3x higher ef_construction bought only about
++0.015-0.02. The graph-quality hypothesis is therefore only weakly
+supported; the old path still leads (0.914 / 0.954 / 0.969). Filtered p50
+from the now-separate-pass sweep: 0.927 / 1.747 / 2.500ms (monotonic, quiet
+machine). Build 3,969s, streamed inserts 153.2 vec/s. At matched recall
+(~0.92) that is roughly 3-4x faster than the unpartitioned filtered path
+(~8.5-10ms at ef 40, recall 0.914; different sessions, approximate).
+Decision: stop 1M partitioning experiments; document as a bounded opt-in.

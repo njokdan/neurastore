@@ -215,6 +215,30 @@ might actually be worth building), now backed by evidence that ruled
 out every cheaper alternative first, not just intuition that it might
 help.
 
+## Partitioning, built and measured: a real but bounded win
+
+The metadata-partitioned architecture (opt-in, one equality-filter field
+per collection) was built and benchmarked at 1M scale on SIFT, with an
+exact filtered-recall check so speed was never judged without correctness.
+Filtered recall@10 / filtered p50 at 25% selectivity:
+
+| | No partitioning | Partitioned |
+|---|---|---|
+| ef_search=40 | recall 0.914, p50 ~8.5-10ms | recall 0.834, p50 ~0.5-0.9ms |
+| ef_search=200 | recall 0.969 | recall 0.921, p50 ~2.5ms |
+| Best recall reached (ef up to 400, m=16 efc=64) | 0.977 | 0.913 |
+
+Reading: at matched recall (~0.92) the partitioned path is roughly 3-4x
+faster (2.5ms vs the baseline's 8.5-10ms at ef=40, measured in different
+sessions, so treat the ratio as approximate). It cannot reach the old
+path's recall above ~0.92-0.93, even with a higher `ef_construction`
+(200 gained only ~0.02), and it costs roughly 3x build time, 1.4-1.9x
+slower streamed inserts, and about 2x vector memory (memory not yet
+measured). The 0.89x-0.99x "filter tax" it reports is real but flattering,
+because the baseline's slower path is also the higher-recall one.
+Verdict: worthwhile as an opt-in for latency-sensitive, read-heavy
+collections where recall near 0.9 is acceptable; not a general replacement.
+
 ## What's deliberately not built, and why
 
 - **gRPC** — a real, understood tradeoff (binary encoding, generated

@@ -107,3 +107,123 @@ computations per query at that scale, over 32x the graph traversal's
 metadata-partitioned filtering architecture is the well-justified next
 direction. Full reasoning in `PORTFOLIO.md`.
 
+
+## Beyond the benchmark: what the numbers above do not cover
+
+Checked December 2026 against each vendor's own docs. Pricing and
+features change; re-verify before quoting. None of this is measured by
+NeuraStore's benchmarks.
+
+### Maturity, ecosystem, hosting (pgvector, Milvus)
+
+pgvector and Milvus have years of production use, clients in every major
+language, managed hosting and large communities. NeuraStore has one
+author, a Python client, no managed offering, no replication or
+sharding, and no production deployments. That gap is structural and not
+closed by performance work.
+
+### Pinecone (managed, closed source)
+
+| | Pinecone | NeuraStore |
+|---|---|---|
+| Model | Managed serverless only (bring-your-own-cloud on request) | Self-hosted, open source (Apache 2.0) |
+| Cost | Free Starter (2 GB); Builder $20/mo; Standard $50/mo minimum then storage $0.33/GB/mo, reads $16-18 per million units, writes $4-4.50 per million | Your own compute |
+| Reads billed | 1 read unit per GB of the searched namespace, minimum 0.25 per query | n/a |
+| Filtering | Metadata filtering, published research on accurate filtered search | Filter in graph traversal; partitioning in progress |
+| Measured here | No. No Pinecone benchmark was run. | Yes |
+
+Read units scale with namespace size, so cost per query grows with the
+data searched. NeuraStore's advantage is cost control and self-hosting,
+not a measured speed win. Source: pinecone.io/pricing.
+
+### LanceDB (closest technical competitor)
+
+Rust-native, embedded or cloud, and in the same niche. Its documented
+default is pre-filtering: eligible rows are limited before candidate
+selection, so a filtered query returns the true nearest matching rows.
+It recommends scalar indexes on filtered columns and, for few matches,
+exact search over eligible rows (`bypass_vector_index`), the same idea as
+NeuraStore's brute-force path. Post-filtering is available and can
+return fewer than `limit` rows. LanceDB's own docs warn that approximate
+search can miss qualifying neighbors. No like-for-like SIFT-1M filtered
+benchmark exists between the two; running one is a pending task.
+Source: docs.lancedb.com/search/filtering.
+
+### Agent-memory layer (Mem0, Zep, Letta)
+
+These sit above a vector store and are not direct database competitors.
+
+| | What it is | License |
+|---|---|---|
+| Mem0 | Memory CRUD API over a backing vector store (Qdrant, Chroma, pgvector); hosted tier roughly $19-249/mo | Apache 2.0 |
+| Zep (Graphiti) | Temporal knowledge graph needing a graph DB plus vector search | Apache 2.0 |
+| Letta (MemGPT) | Stateful agent runtime with tiered core and archival memory | Apache 2.0 |
+
+Published comparisons give no independent retrieval benchmarks for the
+three; Zep's "sub-200ms graph queries" is a vendor claim. Their
+backends are potential integration targets for NeuraStore rather than
+rivals. A positioning claim of "sub-10ms agent memory" is not yet true
+for filtered queries at 1M scale and should wait for the partitioning
+result. Source: dev.to comparison, retrieved Dec 2026 (secondary source).
+
+### 1M scale with metadata partitioning enabled (NeuraStore only)
+
+Same SIFT-1M run, partitioning on the `category` field, filtered recall
+measured against exact ground truth on 200 sampled queries. Latency from
+the quiet-machine sweep; build time is of the 800K batch build.
+
+| | No partitioning | Partitioned (m=16, efc=200) |
+|---|---|---|
+| Filtered recall@10, ef_search 40 / 100 / 200 | 0.914 / 0.954 / 0.969 | 0.834 / 0.898 / 0.921 |
+| Filtered p50 (ms), ef_search 40 / 100 / 200 | ~8.5-10 at ef 40 (see note) | 0.93 / 1.75 / 2.50 |
+| Filter tax at ef_search 40 | 15.3-15.6x | 0.89-0.99x |
+| HNSW build (800K) | 1,087-1,273s | 3,325-4,240s |
+
+Note: the unpartitioned latency at ef 100/200 was not measured cleanly
+(the sweep ran on a loaded machine), so no matched-recall speedup is
+quoted beyond roughly 3-4x at recall ~0.92. Partitioned recall plateaus
+near 0.91-0.93; the unpartitioned path reaches 0.977 at ef_search 400.
+Not compared against pgvector or Milvus at this scale.
+
+### Qdrant (closest Rust competitor, added 30 Dec 2026)
+
+Open source, Rust, widely used. Figures below are Qdrant's own
+measurements (1M deep-image-96 vectors, v1.18.2, one laptop-class
+machine) and are not comparable to NeuraStore's SIFT-1M runs. None of
+this was measured by NeuraStore's benchmarks.
+
+| | Qdrant (its own numbers) | NeuraStore |
+|---|---|---|
+| Filtered recall, 20% filter | 94.8% at 1.2 ms (filterable HNSW) | about 0.92 at 25%, partitioned, ef 200 |
+| Filtered recall, 1% filter | 99.8% at 1.0 ms (filterable HNSW) | not measured below 25% |
+| ACORN cost | about 2.1-2.9x latency on single filters | n/a |
+| Filterable-HNSW build cost | 4.4-5.6x longer | 2.6-3.8x longer (partitioned) |
+| Hybrid (BM25 + sparse + dense), multivectors | Yes | No |
+| RBAC, audit log, backups and restore, rolling upgrades | Yes | Auth, TLS and rate limiting only |
+| Embedded edge option | Qdrant Edge (beta) | No |
+
+Qdrant's recall on filtered queries is higher than NeuraStore's
+partitioning plateau, and its feature set is wider. Sources:
+qdrant.tech/blog/filtered-vector-search-acorn and qdrant.tech.
+
+## Where NeuraStore is distinct, and where it is not
+
+Honest status: today NeuraStore has no capability a competitor lacks.
+Its differences are in posture and method, and the rest must be earned.
+
+Distinct today:
+- Every claim is backed by a measurement against exact ground truth,
+  and failed hypotheses are published (HISTORY.md), not removed.
+- The benchmark reports filtered recall and the filter tax together, so
+  a speed gain cannot hide a recall loss.
+- A small, from-scratch Rust codebase that one person can read end to end.
+
+Not distinct: HNSW, filtered traversal, partitioning and brute-force
+fallback all exist elsewhere. The engine is not faster or more complete
+than Qdrant, Milvus or pgvector overall.
+
+To be earned (roadmap phase 13): a planner that picks the plan from
+estimated selectivity, a per-collection recall target, a sampled exact
+audit and tail-recall reporting. The position this supports is
+"measured recall, not claimed recall". It is a claim only after the
+phase-13 pass test holds on real data.

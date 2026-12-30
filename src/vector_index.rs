@@ -121,6 +121,40 @@ pub struct FilteredSearchStats {
     pub nodes_matched: usize,
 }
 
+/// Configuration for the metadata-partitioned filtering structure --
+/// see PARTITIONING_DESIGN.md for the full design and reasoning. v1
+/// scope, stated explicitly: exactly one partition key per collection,
+/// equality filters only (range queries on this field keep using the
+/// existing predicate-in-traversal path, unchanged), and a hard
+/// cardinality cap -- values beyond it are never silently dropped from
+/// the index, they just don't get the partitioning speedup and keep
+/// using the existing global-index path for that specific value.
+#[derive(Debug, Clone)]
+pub struct PartitionConfig {
+    pub field: String,
+    pub max_cardinality: usize,
+    /// Optional `(m, ef_construction)` for the partition sub-graphs only
+    /// (the global graph is unaffected). `None` uses `HnswParams::default()`.
+    /// Added after the 1M run showed partition recall plateauing near 0.91
+    /// even at ef_search=400, which points at graph quality, not search effort.
+    pub hnsw_override: Option<(usize, usize)>,
+}
+
+/// One partition's sub-graph: deliberately minimal compared to
+/// `VectorIndex` itself -- every record in a partition already matches
+/// its filter by construction, so a partition needs its own HNSW graph
+/// and tombstone tracking (for deletes/updates), but not its own
+/// `field_index` or per-record metadata storage the way the global
+/// index does. That's the whole point: no predicate evaluation needed
+/// inside a partition at query time.
+struct Partition {
+    hnsw: HnswIndex,
+    tombstoned: HashSet<usize>,
+    /// partition-internal HNSW node id -> RecordId, pushed in lockstep
+    /// with `hnsw.insert` (same pattern as `VectorIndex::id_map`).
+    id_map: Vec<RecordId>,
+}
+
 pub struct VectorIndex {
     hnsw: HnswIndex,
     /// internal HNSW node id -> RecordId. Grows by one on every
@@ -167,13 +201,43 @@ pub struct VectorIndex {
     /// random stream `build()` started, instead of every `insert()` call
     /// re-seeding and producing a biased/repeated level distribution.
     rng: StdRng,
+    /// `None` means partitioning is off entirely (the default, and the
+    /// only state before PARTITIONING_DESIGN.md's work began) --
+    /// records only ever live in the global index above. See
+    /// `PartitionConfig`'s doc comment for v1 scope.
+    partition_key: Option<PartitionConfig>,
+    /// canonical partition value -> its own sub-graph. Only ever
+    /// populated when `partition_key` is set. `FxHashMap`, same
+    /// reasoning as `metadata`/`field_index` above -- this is looked up
+    /// on every insert and (once query routing lands) every equality
+    /// query on the partitioned field.
+    partitions: FxHashMap<String, Partition>,
+    /// external RecordId -> (canonical partition value, its internal id
+    /// *within that partition's own HnswIndex* -- a completely separate
+    /// id space from the global index's internal ids). Only ever has an
+    /// entry for records that actually landed in a partition (has the
+    /// configured field, and didn't hit the cardinality cap). Needed so
+    /// `delete()` can find and tombstone the right node in the right
+    /// partition, not just the global index.
+    partition_membership: HashMap<RecordId, (String, usize)>,
 }
 
 impl VectorIndex {
     /// Build a fresh index from a snapshot of records. Records with
     /// mismatched vector dimension are skipped (schema validation at
     /// write time is still not enforced elsewhere as of Phase 4).
-    pub fn build(records: &[Record], params: HnswParams, seed: u64) -> Self {
+    ///
+    /// `partition_key` set here, not applied retroactively after the
+    /// fact -- records get routed to their partition (or not) as they're
+    /// inserted during this call, which is also why a rebuild (Engine's
+    /// `compact()`) must pass the *same* config back in, the same
+    /// precedent already established for `HnswParams` reuse across
+    /// compaction (`compact_rebuilds_index_when_one_exists_using_previously_used_params`).
+    /// Passing `None` here after partitioning was previously configured
+    /// would silently turn it off on the next rebuild -- Engine is
+    /// responsible for not doing that, mirroring how it already tracks
+    /// `index_params` for the same reason.
+    pub fn build(records: &[Record], params: HnswParams, seed: u64, partition_key: Option<PartitionConfig>) -> Self {
         let mut index = Self {
             hnsw: HnswIndex::new(params),
             id_map: Vec::with_capacity(records.len()),
@@ -184,6 +248,9 @@ impl VectorIndex {
             dim: None,
             live_count: 0,
             rng: StdRng::seed_from_u64(seed),
+            partition_key,
+            partitions: FxHashMap::default(),
+            partition_membership: HashMap::new(),
         };
         for record in records {
             index.insert(record.id, &record.vector, &record.metadata);
@@ -193,8 +260,8 @@ impl VectorIndex {
 
     /// Create an empty index ready to grow purely incrementally via
     /// `insert()` -- the counterpart to `build()`'s all-at-once
-    /// construction.
-    pub fn empty(params: HnswParams, seed: u64) -> Self {
+    /// construction. Same `partition_key` reasoning as `build()`.
+    pub fn empty(params: HnswParams, seed: u64, partition_key: Option<PartitionConfig>) -> Self {
         Self {
             hnsw: HnswIndex::new(params),
             id_map: Vec::new(),
@@ -205,6 +272,9 @@ impl VectorIndex {
             dim: None,
             live_count: 0,
             rng: StdRng::seed_from_u64(seed),
+            partition_key,
+            partitions: FxHashMap::default(),
+            partition_membership: HashMap::new(),
         }
     }
 
@@ -252,16 +322,74 @@ impl VectorIndex {
         if !is_update {
             self.live_count += 1;
         }
+
+        // Partition routing -- additive, on top of the global insert
+        // above, which is unchanged and always happens regardless of
+        // whether partitioning is configured. See PARTITIONING_DESIGN.md.
+        if let Some(config) = &self.partition_key {
+            // An update to a record that was previously in a partition:
+            // tombstone its old partition-internal node first, the same
+            // "old node becomes stale the instant a new one exists"
+            // reasoning as the global index's own update handling above.
+            if let Some((old_value, old_partition_internal)) = self.partition_membership.remove(&id) {
+                if let Some(partition) = self.partitions.get_mut(&old_value) {
+                    partition.tombstoned.insert(old_partition_internal);
+                }
+            }
+
+            if let Some(value) = metadata.get(&config.field) {
+                let key = value.canonical_key();
+                let is_new_value = !self.partitions.contains_key(&key);
+                if is_new_value && self.partitions.len() >= config.max_cardinality {
+                    // Cardinality cap reached. Not a silent coverage gap:
+                    // the record is already fully in the global index
+                    // above, and stays fully searchable via the existing
+                    // predicate-in-traversal path for this value -- it
+                    // just doesn't get the partitioning speedup. Logged
+                    // once per newly-refused value, not per insert, so a
+                    // real cardinality misconfiguration is visible
+                    // without spamming the log on every write.
+                    eprintln!(
+                        "NeuraStore: partition cardinality cap ({}) reached for field '{}' -- value '{}' will not be partitioned, falling back to the standard filtered-search path for it",
+                        config.max_cardinality, config.field, key
+                    );
+                } else {
+                    let mut sub_params = HnswParams { metric: self.hnsw.metric(), ..HnswParams::default() };
+                    if let Some((m, efc)) = config.hnsw_override {
+                        sub_params.m = m;
+                        sub_params.m_max0 = m * 2;
+                        sub_params.ef_construction = efc;
+                    }
+                    let partition = self.partitions.entry(key.clone()).or_insert_with(|| Partition {
+                        hnsw: HnswIndex::new(sub_params),
+                        tombstoned: HashSet::new(),
+                        id_map: Vec::new(),
+                    });
+                    let partition_internal = partition.hnsw.insert(vector.to_vec(), &mut self.rng);
+                    partition.id_map.push(id);
+                    self.partition_membership.insert(id, (key, partition_internal));
+                }
+            }
+        }
+
         true
     }
 
     /// Soft-delete: the id is filtered out of all future search results,
     /// but its graph node stays in place (see module docs). A no-op if
-    /// the id was never inserted or was already deleted.
+    /// the id was never inserted or was already deleted. Also tombstones
+    /// the record's node in its partition, if it has one -- deletes must
+    /// reach both structures, or a deleted record would keep showing up
+    /// in partitioned-field searches after query routing lands.
     pub fn delete(&mut self, id: RecordId) {
         if let Some(&internal) = self.id_to_internal.get(&id) {
             if self.tombstoned.insert(internal) {
                 self.live_count = self.live_count.saturating_sub(1);
+            }
+        }
+        if let Some((value, partition_internal)) = self.partition_membership.get(&id) {
+            if let Some(partition) = self.partitions.get_mut(value) {
+                partition.tombstoned.insert(*partition_internal);
             }
         }
     }
@@ -290,6 +418,47 @@ impl VectorIndex {
 
     fn is_live_internal(&self, internal_id: usize) -> bool {
         !self.tombstoned.contains(&internal_id)
+    }
+
+    /// The partition sub-graph that serves this filter, if any: only an
+    /// equality filter on the configured partition field whose value has
+    /// its own sub-graph. Everything else (range ops, other fields,
+    /// cap-refused values, partitioning off) returns None and keeps using
+    /// the existing paths unchanged.
+    fn partition_for(&self, field: &str, op: &FilterOp) -> Option<&Partition> {
+        let config = self.partition_key.as_ref()?;
+        if config.field != field {
+            return None;
+        }
+        match op {
+            FilterOp::Eq(target) => self.partitions.get(&target.canonical_key()),
+            _ => None,
+        }
+    }
+
+    /// Search one partition's sub-graph. No predicate is evaluated: every
+    /// node already matches by construction. Tombstoned nodes (deleted or
+    /// moved-away records) are overfetched past and filtered, mirroring
+    /// `VectorIndex::search`.
+    fn search_partition(partition: &Partition, query: &[f32], k: usize, ef_search: usize) -> Vec<(RecordId, f32)> {
+        if partition.tombstoned.is_empty() {
+            return partition
+                .hnsw
+                .search(query, k, ef_search)
+                .into_iter()
+                .map(|(i, d)| (partition.id_map[i], d))
+                .collect();
+        }
+        let overfetch_k = k + partition.tombstoned.len().min(k * 4 + 50);
+        let overfetch_ef = ef_search.max(overfetch_k);
+        partition
+            .hnsw
+            .search(query, overfetch_k, overfetch_ef)
+            .into_iter()
+            .filter(|(i, _)| !partition.tombstoned.contains(i))
+            .take(k)
+            .map(|(i, d)| (partition.id_map[i], d))
+            .collect()
     }
 
     /// Approximate k-NN search, translated back to RecordIds, with
@@ -403,6 +572,18 @@ impl VectorIndex {
         max_visits: usize,
         brute_force_threshold: usize,
     ) -> Vec<(RecordId, f32)> {
+        // Partition routing (PARTITIONING_DESIGN.md step 2), checked FIRST
+        // and using the partition's own live count (O(1)) -- the first
+        // 1M-scale run showed that building the candidate list from
+        // `field_index` (O(candidates), ~250K here) before routing cost
+        // milliseconds per query and masked most of the benefit. Small
+        // partitions still take exact brute force below.
+        if let Some(partition) = self.partition_for(field, op) {
+            let live = partition.id_map.len() - partition.tombstoned.len();
+            if live > brute_force_threshold {
+                return Self::search_partition(partition, query, k, ef_search);
+            }
+        }
         if let FilterOp::Eq(target) = op {
             let key = target.canonical_key();
             let candidate_internal_ids: Vec<usize> = self
@@ -555,6 +736,16 @@ impl VectorIndex {
         max_visits: usize,
         brute_force_threshold: usize,
     ) -> (Vec<(RecordId, f32)>, FilteredSearchStats) {
+        if let Some(partition) = self.partition_for(field, op) {
+            let live = partition.id_map.len() - partition.tombstoned.len();
+            if live > brute_force_threshold {
+                // Routed: no predicate traversal, so 0/0 like brute force.
+                return (
+                    Self::search_partition(partition, query, k, ef_search),
+                    FilteredSearchStats { nodes_visited: 0, nodes_matched: 0 },
+                );
+            }
+        }
         if let FilterOp::Eq(target) = op {
             let key = target.canonical_key();
             let candidate_count = self
@@ -613,7 +804,7 @@ mod tests {
             rec(200, vec![10.0, 10.0]),
             rec(300, vec![0.1, 0.1]),
         ];
-        let index = VectorIndex::build(&records, HnswParams::default(), 1);
+        let index = VectorIndex::build(&records, HnswParams::default(), 1, None);
         let results = index.search(&[0.0, 0.0], 2, 20);
 
         let ids: Vec<RecordId> = results.iter().map(|(id, _)| *id).collect();
@@ -629,7 +820,7 @@ mod tests {
             rec(2, vec![1.0, 2.0]), // wrong dim, should be skipped
             rec(3, vec![4.0, 5.0, 6.0]),
         ];
-        let index = VectorIndex::build(&records, HnswParams::default(), 1);
+        let index = VectorIndex::build(&records, HnswParams::default(), 1, None);
         assert_eq!(index.len(), 2);
         assert_eq!(index.dim(), Some(3));
     }
@@ -637,13 +828,13 @@ mod tests {
     #[test]
     fn skips_records_with_empty_vector() {
         let records = vec![rec(1, vec![]), rec(2, vec![1.0, 2.0])];
-        let index = VectorIndex::build(&records, HnswParams::default(), 1);
+        let index = VectorIndex::build(&records, HnswParams::default(), 1, None);
         assert_eq!(index.len(), 1);
     }
 
     #[test]
     fn incremental_insert_extends_an_existing_index() {
-        let mut index = VectorIndex::empty(HnswParams::default(), 1);
+        let mut index = VectorIndex::empty(HnswParams::default(), 1, None);
         assert!(index.insert(1, &[0.0, 0.0], &HashMap::new()));
         assert_eq!(index.len(), 1);
         assert!(index.insert(2, &[10.0, 10.0], &HashMap::new()));
@@ -659,7 +850,7 @@ mod tests {
 
     #[test]
     fn incremental_insert_rejects_dimension_mismatch_after_first_vector() {
-        let mut index = VectorIndex::empty(HnswParams::default(), 1);
+        let mut index = VectorIndex::empty(HnswParams::default(), 1, None);
         assert!(index.insert(1, &[1.0, 2.0, 3.0], &HashMap::new()));
         assert!(!index.insert(2, &[1.0, 2.0], &HashMap::new())); // wrong dim
         assert_eq!(index.len(), 1);
@@ -667,7 +858,7 @@ mod tests {
 
     #[test]
     fn delete_removes_id_from_search_results() {
-        let mut index = VectorIndex::empty(HnswParams::default(), 1);
+        let mut index = VectorIndex::empty(HnswParams::default(), 1, None);
         index.insert(1, &[0.0, 0.0], &HashMap::new());
         index.insert(2, &[0.01, 0.01], &HashMap::new());
         index.insert(3, &[0.02, 0.02], &HashMap::new());
@@ -685,7 +876,7 @@ mod tests {
 
     #[test]
     fn reinserting_a_deleted_id_undeletes_it() {
-        let mut index = VectorIndex::empty(HnswParams::default(), 1);
+        let mut index = VectorIndex::empty(HnswParams::default(), 1, None);
         index.insert(1, &[0.0, 0.0], &HashMap::new());
         index.delete(1);
         assert!(index.is_deleted(1));
@@ -700,7 +891,7 @@ mod tests {
         // somewhere far away. A query near the OLD location must not
         // return id 1 anymore -- if the stale internal node were still
         // live, this would incorrectly still match.
-        let mut index = VectorIndex::empty(HnswParams::default(), 1);
+        let mut index = VectorIndex::empty(HnswParams::default(), 1, None);
         index.insert(1, &[0.0, 0.0], &HashMap::new());
         index.insert(2, &[0.01, 0.01], &HashMap::new());
 
@@ -723,7 +914,7 @@ mod tests {
 
     #[test]
     fn search_filtered_only_returns_matching_metadata() {
-        let mut index = VectorIndex::empty(HnswParams::default(), 1);
+        let mut index = VectorIndex::empty(HnswParams::default(), 1, None);
         for i in 0..20u64 {
             let category = if i % 2 == 0 { "docs" } else { "code" };
             index.insert(i, &[i as f32, 0.0], &HashMap::from([("category".to_string(), MetadataValue::String(category.to_string()))]));
@@ -738,7 +929,7 @@ mod tests {
 
     #[test]
     fn search_filtered_excludes_deleted_records() {
-        let mut index = VectorIndex::empty(HnswParams::default(), 1);
+        let mut index = VectorIndex::empty(HnswParams::default(), 1, None);
         for i in 0..10u64 {
             index.insert(i, &[i as f32, 0.0], &HashMap::from([("category".to_string(), MetadataValue::String("docs".to_string()))]));
         }
@@ -751,7 +942,7 @@ mod tests {
 
     #[test]
     fn search_filtered_returns_empty_for_unknown_value() {
-        let mut index = VectorIndex::empty(HnswParams::default(), 1);
+        let mut index = VectorIndex::empty(HnswParams::default(), 1, None);
         index.insert(1, &[0.0, 0.0], &HashMap::from([("category".to_string(), MetadataValue::String("docs".to_string()))]));
         let results = index.search_filtered(&[0.0, 0.0], 5, 50, "category", &FilterOp::Eq(MetadataValue::String("nonexistent".to_string())));
         assert!(results.is_empty());
@@ -761,7 +952,7 @@ mod tests {
 
     #[test]
     fn numeric_equality_filter_matches_exact_number() {
-        let mut index = VectorIndex::empty(HnswParams::default(), 1);
+        let mut index = VectorIndex::empty(HnswParams::default(), 1, None);
         index.insert(1, &[0.0, 0.0], &HashMap::from([("price".to_string(), MetadataValue::Number(29.99))]));
         index.insert(2, &[1.0, 1.0], &HashMap::from([("price".to_string(), MetadataValue::Number(50.0))]));
         let results = index.search_filtered(&[0.0, 0.0], 5, 50, "price", &FilterOp::Eq(MetadataValue::Number(29.99)));
@@ -777,7 +968,7 @@ mod tests {
         // as equal, even though naively stringifying both would produce
         // the same text. canonical_key()'s type-tagged prefix exists
         // specifically to prevent this.
-        let mut index = VectorIndex::empty(HnswParams::default(), 1);
+        let mut index = VectorIndex::empty(HnswParams::default(), 1, None);
         index.insert(1, &[0.0, 0.0], &HashMap::from([("code".to_string(), MetadataValue::String("42".to_string()))]));
         index.insert(2, &[1.0, 1.0], &HashMap::from([("code".to_string(), MetadataValue::Number(42.0))]));
 
@@ -790,7 +981,7 @@ mod tests {
 
     #[test]
     fn range_filter_gt_excludes_boundary_and_below() {
-        let mut index = VectorIndex::empty(HnswParams::default(), 1);
+        let mut index = VectorIndex::empty(HnswParams::default(), 1, None);
         for (id, price) in [(1, 10.0), (2, 20.0), (3, 30.0)] {
             index.insert(id, &[id as f32, 0.0], &HashMap::from([("price".to_string(), MetadataValue::Number(price))]));
         }
@@ -802,7 +993,7 @@ mod tests {
 
     #[test]
     fn range_filter_gte_includes_boundary() {
-        let mut index = VectorIndex::empty(HnswParams::default(), 1);
+        let mut index = VectorIndex::empty(HnswParams::default(), 1, None);
         for (id, price) in [(1, 10.0), (2, 20.0), (3, 30.0)] {
             index.insert(id, &[id as f32, 0.0], &HashMap::from([("price".to_string(), MetadataValue::Number(price))]));
         }
@@ -814,7 +1005,7 @@ mod tests {
 
     #[test]
     fn range_filter_lt_and_lte_are_correctly_exclusive_and_inclusive() {
-        let mut index = VectorIndex::empty(HnswParams::default(), 1);
+        let mut index = VectorIndex::empty(HnswParams::default(), 1, None);
         for (id, price) in [(1, 10.0), (2, 20.0), (3, 30.0)] {
             index.insert(id, &[id as f32, 0.0], &HashMap::from([("price".to_string(), MetadataValue::Number(price))]));
         }
@@ -829,7 +1020,7 @@ mod tests {
 
     #[test]
     fn range_filter_against_non_numeric_field_matches_nothing_not_panics() {
-        let mut index = VectorIndex::empty(HnswParams::default(), 1);
+        let mut index = VectorIndex::empty(HnswParams::default(), 1, None);
         index.insert(1, &[0.0, 0.0], &HashMap::from([("category".to_string(), MetadataValue::String("docs".to_string()))]));
         let results = index.search_filtered(&[0.0, 0.0], 5, 50, "category", &FilterOp::Gt(10.0));
         assert!(results.is_empty(), "a range filter against a string field should match nothing, not panic or error");
@@ -837,7 +1028,7 @@ mod tests {
 
     #[test]
     fn boolean_equality_filter_works() {
-        let mut index = VectorIndex::empty(HnswParams::default(), 1);
+        let mut index = VectorIndex::empty(HnswParams::default(), 1, None);
         index.insert(1, &[0.0, 0.0], &HashMap::from([("in_stock".to_string(), MetadataValue::Bool(true))]));
         index.insert(2, &[1.0, 1.0], &HashMap::from([("in_stock".to_string(), MetadataValue::Bool(false))]));
         let results = index.search_filtered(&[0.0, 0.0], 5, 50, "in_stock", &FilterOp::Eq(MetadataValue::Bool(true)));
@@ -850,7 +1041,7 @@ mod tests {
         // selective-candidate shortcut -- see search_filtered's doc
         // comment), so this specifically exercises that path with enough
         // data to be a meaningful, non-trivial traversal.
-        let mut index = VectorIndex::empty(HnswParams::default(), 1);
+        let mut index = VectorIndex::empty(HnswParams::default(), 1, None);
         let mut rng_seed = 1u64;
         for id in 0..200u64 {
             rng_seed = rng_seed.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -869,7 +1060,7 @@ mod tests {
         // not just claimed in a doc comment: calling the explicit-budget
         // version with 20,000 must produce identical results to calling
         // the default version on the same data and query.
-        let mut index = VectorIndex::empty(HnswParams::default(), 1);
+        let mut index = VectorIndex::empty(HnswParams::default(), 1, None);
         let mut rng_seed = 5u64;
         for id in 0..300u64 {
             rng_seed = rng_seed.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -888,7 +1079,7 @@ mod tests {
         // on a large, broad-selectivity dataset should visibly cap how
         // much of the graph gets explored, unlike a generous budget on
         // the same data/query.
-        let mut index = VectorIndex::empty(HnswParams::default(), 1);
+        let mut index = VectorIndex::empty(HnswParams::default(), 1, None);
         let mut rng_seed = 11u64;
         for id in 0..2000u64 {
             rng_seed = rng_seed.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -918,7 +1109,7 @@ mod tests {
         // comfortably above BRUTE_FORCE_THRESHOLD (3,000, ~4,000 candidates with margin) so this
         // exercises the graph-traversal path being tested, matching the
         // sizing rationale in search_filtered_matches_brute_force_ground_truth_when_broad.
-        let mut index = VectorIndex::empty(HnswParams::default(), 1);
+        let mut index = VectorIndex::empty(HnswParams::default(), 1, None);
         let mut rng_seed = 21u64;
         for id in 0..16_000u64 {
             rng_seed = rng_seed.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -941,7 +1132,7 @@ mod tests {
         // takes the brute-force candidate path, which never touches
         // search_layer's filter closure at all -- stats must honestly
         // report zero rather than a misleading nonzero number.
-        let mut index = VectorIndex::empty(HnswParams::default(), 1);
+        let mut index = VectorIndex::empty(HnswParams::default(), 1, None);
         for id in 0..50u64 {
             let category = if id == 0 { "rare" } else { "common" };
             index.insert(id, &[id as f32, 0.0], &HashMap::from([("category".to_string(), MetadataValue::String(category.to_string()))]));
@@ -962,7 +1153,7 @@ mod tests {
         // 16,000 records, exactly 4,000 (25%) matching "target" --
         // comfortably above BRUTE_FORCE_THRESHOLD to force the
         // graph-traversal path, same sizing rationale as the test above.
-        let mut index = VectorIndex::empty(HnswParams::default(), 1);
+        let mut index = VectorIndex::empty(HnswParams::default(), 1, None);
         for id in 0..16_000u64 {
             let category = if id % 4 == 0 { "target" } else { "other" };
             let x = (id % 100) as f32;
@@ -995,7 +1186,7 @@ mod tests {
         // dataset should take the graph-traversal path at the default
         // threshold (3,000) and the brute-force path once the threshold
         // is raised past 4,000.
-        let mut index = VectorIndex::empty(HnswParams::default(), 1);
+        let mut index = VectorIndex::empty(HnswParams::default(), 1, None);
         for id in 0..16_000u64 {
             let category = if id % 4 == 0 { "target" } else { "other" };
             let x = (id % 100) as f32;
@@ -1018,7 +1209,7 @@ mod tests {
         // brute-force path and the graph-traversal path must agree on
         // results for the exact same query, even though they're
         // completely different code paths.
-        let mut index = VectorIndex::empty(HnswParams::default(), 1);
+        let mut index = VectorIndex::empty(HnswParams::default(), 1, None);
         for id in 0..16_000u64 {
             let category = if id % 4 == 0 { "target" } else { "other" };
             let x = (id % 100) as f32;
@@ -1042,6 +1233,250 @@ mod tests {
         assert_eq!(via_brute_force.len(), 10);
     }
 
+    // -- Step 2: partition query routing --
+
+    fn partitioned_index(n: u64) -> VectorIndex {
+        let cfg = PartitionConfig { field: "category".to_string(), max_cardinality: 16, hnsw_override: None };
+        let mut index = VectorIndex::empty(HnswParams::default(), 7, Some(cfg));
+        for id in 0..n {
+            let category = if id % 4 == 0 { "target" } else { "other" };
+            let x = (id % 100) as f32;
+            let y = (id / 100) as f32;
+            index.insert(id, &[x, y], &HashMap::from([("category".to_string(), MetadataValue::String(category.to_string()))]));
+        }
+        index
+    }
+
+    fn target_op() -> FilterOp {
+        FilterOp::Eq(MetadataValue::String("target".to_string()))
+    }
+
+    #[test]
+    fn routed_query_returns_only_records_of_that_partition_and_skips_traversal() {
+        let index = partitioned_index(16_000);
+        let (results, stats) = index.search_filtered_with_stats(&[0.0, 0.0], 10, 100, "category", &target_op(), 20_000, 3_000);
+        assert_eq!(results.len(), 10);
+        assert!(results.iter().all(|(id, _)| id % 4 == 0), "partition must never return another value's records");
+        assert_eq!(stats.nodes_visited, 0, "routed queries do no predicate traversal");
+    }
+
+    #[test]
+    fn routed_query_recall_matches_brute_force_ground_truth() {
+        let index = partitioned_index(16_000);
+        let query = [37.0f32, 41.0];
+        let routed = index.search_filtered_with_max_visits_and_threshold(&query, 10, 100, "category", &target_op(), 20_000, 3_000);
+        let exact = index.search_filtered_with_max_visits_and_threshold(&query, 10, 100, "category", &target_op(), 20_000, 100_000);
+        let exact_ids: HashSet<RecordId> = exact.iter().map(|(i, _)| *i).collect();
+        let hits = routed.iter().filter(|(i, _)| exact_ids.contains(i)).count();
+        assert!(hits >= 9, "recall@10 vs exact was {}/10", hits);
+    }
+
+    #[test]
+    fn routed_query_excludes_deleted_and_moved_records() {
+        let mut index = partitioned_index(16_000);
+        let before = index.search_filtered_with_max_visits_and_threshold(&[0.0, 0.0], 10, 100, "category", &target_op(), 20_000, 3_000);
+        let victim = before[0].0;
+        index.delete(victim);
+        // Move another top result to a different partition via update.
+        let moved = before[1].0;
+        index.insert(moved, &[0.0, 0.0], &HashMap::from([("category".to_string(), MetadataValue::String("other".to_string()))]));
+        let after = index.search_filtered_with_max_visits_and_threshold(&[0.0, 0.0], 10, 100, "category", &target_op(), 20_000, 3_000);
+        assert_eq!(after.len(), 10);
+        assert!(after.iter().all(|(id, _)| *id != victim && *id != moved));
+    }
+
+    #[test]
+    fn range_filters_and_other_fields_ignore_partitions() {
+        let index = partitioned_index(16_000);
+        // Non-partition field: falls through to the existing path.
+        assert!(index.partition_for("other_field", &target_op()).is_none());
+        // Range op on the partition field: also falls through.
+        let gt = FilterOp::Gt(1.0);
+        assert!(index.partition_for("category", &gt).is_none());
+        assert!(index.partition_for("category", &target_op()).is_some());
+    }
+
+    #[test]
+    fn cap_refused_value_still_returns_correct_results_via_fallback() {
+        let cfg = PartitionConfig { field: "category".to_string(), max_cardinality: 1, hnsw_override: None };
+        let mut index = VectorIndex::empty(HnswParams::default(), 3, Some(cfg));
+        for id in 0..8_000u64 {
+            let category = if id % 2 == 0 { "a" } else { "b" };
+            index.insert(id, &[(id % 90) as f32, (id / 90) as f32], &HashMap::from([("category".to_string(), MetadataValue::String(category.to_string()))]));
+        }
+        let op_b = FilterOp::Eq(MetadataValue::String("b".to_string()));
+        assert!(index.partition_for("category", &op_b).is_none(), "second value exceeds the cap of 1");
+        let r = index.search_filtered_with_max_visits_and_threshold(&[0.0, 0.0], 5, 100, "category", &op_b, 20_000, 3_000);
+        assert_eq!(r.len(), 5);
+        assert!(r.iter().all(|(id, _)| id % 2 == 1));
+    }
+
+    #[test]
+    fn partitioning_off_is_unchanged() {
+        let mut index = VectorIndex::empty(HnswParams::default(), 1, None);
+        index.insert(1, &[0.0, 0.0], &HashMap::from([("category".to_string(), MetadataValue::String("target".to_string()))]));
+        assert!(index.partition_for("category", &target_op()).is_none());
+    }
+
+    #[test]
+    #[ignore]
+    fn timing_routed_vs_unfiltered_diagnostic() {
+        use rand::{Rng, SeedableRng};
+        let mut r = rand::rngs::StdRng::seed_from_u64(5);
+        let cfg = PartitionConfig { field: "category".to_string(), max_cardinality: 16, hnsw_override: None };
+        let mut index = VectorIndex::empty(HnswParams::default(), 7, Some(cfg));
+        let n = 80_000u64;
+        for id in 0..n {
+            let v: Vec<f32> = (0..128).map(|_| r.gen::<f32>()).collect();
+            index.insert(id, &v, &HashMap::from([("category".to_string(), MetadataValue::String(format!("c{}", id % 4)))]));
+        }
+        let op = FilterOp::Eq(MetadataValue::String("c1".to_string()));
+        let qs: Vec<Vec<f32>> = (0..300).map(|_| (0..128).map(|_| r.gen::<f32>()).collect()).collect();
+        let t = std::time::Instant::now();
+        for q in &qs { std::hint::black_box(index.search(q, 10, 40)); }
+        let unf = t.elapsed().as_secs_f64() * 1000.0 / 300.0;
+        let t = std::time::Instant::now();
+        for q in &qs { std::hint::black_box(index.search_filtered_with_max_visits_and_threshold(q, 10, 40, "category", &op, 20_000, 3_000)); }
+        let fil = t.elapsed().as_secs_f64() * 1000.0 / 300.0;
+        println!("TIMING unfiltered {:.3}ms routed-filtered {:.3}ms ratio {:.2}x", unf, fil, fil / unf);
+    }
+
+    #[test]
+    #[ignore]
+    fn timing_insert_cost_with_and_without_partitioning_diagnostic() {
+        use rand::{Rng, SeedableRng};
+        let n = 60_000u64;
+        let mut r = rand::rngs::StdRng::seed_from_u64(9);
+        let data: Vec<Vec<f32>> = (0..n).map(|_| (0..128).map(|_| r.gen::<f32>()).collect()).collect();
+        for (label, cfg) in [("no-partition", None), ("partitioned", Some(PartitionConfig { field: "category".to_string(), max_cardinality: 16, hnsw_override: None }))] {
+            let mut index = VectorIndex::empty(HnswParams::default(), 7, cfg);
+            let t = std::time::Instant::now();
+            for id in 0..n {
+                index.insert(id, &data[id as usize], &HashMap::from([("category".to_string(), MetadataValue::String(format!("c{}", id % 4)))]));
+            }
+            println!("TIMING {} {:.1}s for {} inserts ({:.0} vec/s)", label, t.elapsed().as_secs_f64(), n, n as f64 / t.elapsed().as_secs_f64());
+        }
+    }
+
+    // -- Metadata-partitioned filtering tests (PARTITIONING_DESIGN.md) --
+    // Step 1 scope: insert/delete/build wiring only, no query routing
+    // yet -- these tests inspect internal state directly (the test
+    // module has access, same as several existing tests already do),
+    // since there's no public search-a-partition API to exercise yet.
+
+    #[test]
+    fn insert_with_no_partition_key_configured_leaves_partition_state_empty() {
+        // The critical backward-compatibility guarantee: every one of
+        // the 89 pre-existing tests already proves normal insert/search
+        // behavior is unchanged, but this makes the *reason* explicit --
+        // with no partition key configured, none of the new structures
+        // ever get touched at all.
+        let mut index = VectorIndex::empty(HnswParams::default(), 1, None);
+        index.insert(1, &[0.0, 0.0], &HashMap::from([("category".to_string(), MetadataValue::String("a".to_string()))]));
+        assert!(index.partitions.is_empty());
+        assert!(index.partition_membership.is_empty());
+    }
+
+    #[test]
+    fn insert_with_partition_key_routes_records_into_separate_subgraphs() {
+        let config = PartitionConfig { field: "category".to_string(), max_cardinality: 10, hnsw_override: None };
+        let mut index = VectorIndex::empty(HnswParams::default(), 1, Some(config));
+        for (id, category) in [(1u64, "a"), (2, "a"), (3, "b"), (4, "b"), (5, "b")] {
+            index.insert(id, &[id as f32, 0.0], &HashMap::from([("category".to_string(), MetadataValue::String(category.to_string()))]));
+        }
+        assert_eq!(index.partitions.len(), 2, "exactly 2 distinct values should produce exactly 2 partitions");
+        assert_eq!(index.partitions.get("s:a").unwrap().hnsw.len(), 2, "partition 'a' should contain exactly the 2 records with category=a");
+        assert_eq!(index.partitions.get("s:b").unwrap().hnsw.len(), 3, "partition 'b' should contain exactly the 3 records with category=b");
+        assert_eq!(index.partition_membership.len(), 5, "every one of the 5 records should be tracked as partitioned");
+    }
+
+    #[test]
+    fn records_without_the_partition_field_stay_in_global_index_only() {
+        let config = PartitionConfig { field: "category".to_string(), max_cardinality: 10, hnsw_override: None };
+        let mut index = VectorIndex::empty(HnswParams::default(), 1, Some(config));
+        index.insert(1, &[0.0, 0.0], &HashMap::from([("category".to_string(), MetadataValue::String("a".to_string()))]));
+        // Record 2 has metadata, but not the partition field.
+        index.insert(2, &[1.0, 0.0], &HashMap::from([("other_field".to_string(), MetadataValue::String("x".to_string()))]));
+
+        assert!(index.partition_membership.contains_key(&1));
+        assert!(!index.partition_membership.contains_key(&2), "record 2 has no 'category' field, so it must not be partitioned");
+        // Still fully searchable via the normal, unfiltered global path.
+        let results = index.search(&[1.0, 0.0], 5, 50);
+        assert!(results.iter().any(|(id, _)| *id == 2), "record 2 must still be findable via the global index");
+    }
+
+    #[test]
+    fn cardinality_cap_refuses_new_partitions_without_dropping_the_record() {
+        let config = PartitionConfig { field: "category".to_string(), max_cardinality: 2, hnsw_override: None };
+        let mut index = VectorIndex::empty(HnswParams::default(), 1, Some(config));
+        for (id, category) in [(1u64, "a"), (2, "b"), (3, "c")] {
+            index.insert(id, &[id as f32, 0.0], &HashMap::from([("category".to_string(), MetadataValue::String(category.to_string()))]));
+        }
+        // Only the first 2 distinct values should get partitions -- the
+        // cap is 2, and "c" is the 3rd distinct value encountered.
+        assert_eq!(index.partitions.len(), 2, "cardinality cap of 2 must never be exceeded");
+        assert!(!index.partition_membership.contains_key(&3), "record 3's value hit the cap, so it should not be partitioned");
+        // Not a coverage gap: record 3 is still fully in the global index.
+        let results = index.search(&[3.0, 0.0], 5, 50);
+        assert!(results.iter().any(|(id, _)| *id == 3), "record 3 must still be findable via the global index even though its value wasn't partitioned");
+    }
+
+    #[test]
+    fn deleting_a_partitioned_record_tombstones_it_in_both_the_global_and_partition_index() {
+        let config = PartitionConfig { field: "category".to_string(), max_cardinality: 10, hnsw_override: None };
+        let mut index = VectorIndex::empty(HnswParams::default(), 1, Some(config));
+        index.insert(1, &[0.0, 0.0], &HashMap::from([("category".to_string(), MetadataValue::String("a".to_string()))]));
+        let (value, partition_internal) = index.partition_membership.get(&1).cloned().unwrap();
+
+        index.delete(1);
+
+        assert!(index.is_deleted(1), "the global index must report the record as deleted");
+        assert!(
+            index.partitions.get(&value).unwrap().tombstoned.contains(&partition_internal),
+            "the partition's own tombstone set must also mark this record's node, or it would keep showing up once query routing lands"
+        );
+    }
+
+    #[test]
+    fn updating_a_partitioned_records_value_moves_it_to_the_new_partition() {
+        let config = PartitionConfig { field: "category".to_string(), max_cardinality: 10, hnsw_override: None };
+        let mut index = VectorIndex::empty(HnswParams::default(), 1, Some(config));
+        index.insert(1, &[0.0, 0.0], &HashMap::from([("category".to_string(), MetadataValue::String("a".to_string()))]));
+        let (old_value, old_partition_internal) = index.partition_membership.get(&1).cloned().unwrap();
+        assert_eq!(old_value, "s:a");
+
+        // Update: same id, new category value.
+        index.insert(1, &[0.0, 0.0], &HashMap::from([("category".to_string(), MetadataValue::String("b".to_string()))]));
+
+        let (new_value, _) = index.partition_membership.get(&1).cloned().unwrap();
+        assert_eq!(new_value, "s:b", "the record should now be tracked under its new partition value");
+        assert!(
+            index.partitions.get(&old_value).unwrap().tombstoned.contains(&old_partition_internal),
+            "the old partition's node must be tombstoned once the record moves to a new partition"
+        );
+    }
+
+    #[test]
+    fn build_correctly_reconstructs_partitions_from_a_fresh_snapshot() {
+        // This is what Engine::compact() actually exercises under the
+        // hood (a full rebuild via build(), which loops insert() over
+        // every live record) -- proving build() gets partitioning right
+        // proves compaction does too, without needing separate
+        // compaction-specific partition logic at all.
+        let records = vec![
+            Record::new(1, vec![0.0, 0.0], HashMap::from([("category".to_string(), MetadataValue::String("a".to_string()))]), 1),
+            Record::new(2, vec![1.0, 0.0], HashMap::from([("category".to_string(), MetadataValue::String("a".to_string()))]), 2),
+            Record::new(3, vec![2.0, 0.0], HashMap::from([("category".to_string(), MetadataValue::String("b".to_string()))]), 3),
+        ];
+        let config = PartitionConfig { field: "category".to_string(), max_cardinality: 10, hnsw_override: None };
+        let index = VectorIndex::build(&records, HnswParams::default(), 1, Some(config));
+
+        assert_eq!(index.partitions.len(), 2);
+        assert_eq!(index.partitions.get("s:a").unwrap().hnsw.len(), 2);
+        assert_eq!(index.partitions.get("s:b").unwrap().hnsw.len(), 1);
+        assert_eq!(index.partition_membership.len(), 3);
+    }
+
     #[test]
     fn search_filtered_matches_brute_force_ground_truth_when_broad() {
         // Uses enough matching candidates to exceed BRUTE_FORCE_THRESHOLD
@@ -1057,7 +1492,7 @@ mod tests {
         // falling back to brute force after the threshold was raised.
         use rand::Rng;
         let mut rng_data = StdRng::seed_from_u64(3);
-        let mut index = VectorIndex::empty(HnswParams::default(), 3);
+        let mut index = VectorIndex::empty(HnswParams::default(), 3, None);
         let mut all_vectors = Vec::new();
 
         for i in 0..10_000u64 {
@@ -1105,7 +1540,7 @@ mod tests {
         // path would only ever be "it compiles," never "it's correct."
         use rand::Rng;
         let mut rng_data = StdRng::seed_from_u64(11);
-        let mut index = VectorIndex::empty(HnswParams::default(), 11);
+        let mut index = VectorIndex::empty(HnswParams::default(), 11, None);
         let mut all_vectors = Vec::new();
 
         // 3,000 records, 1-in-3 split -> ~1,000 "docs" candidates:
@@ -1187,9 +1622,9 @@ mod tests {
             .map(|(i, v)| rec(i as u64, v.clone()))
             .collect();
 
-        let batch_index = VectorIndex::build(&records, HnswParams::default(), 3);
+        let batch_index = VectorIndex::build(&records, HnswParams::default(), 3, None);
 
-        let mut incremental_index = VectorIndex::empty(HnswParams::default(), 3);
+        let mut incremental_index = VectorIndex::empty(HnswParams::default(), 3, None);
         for (i, v) in vectors.iter().enumerate() {
             incremental_index.insert(i as u64, v, &HashMap::new());
         }

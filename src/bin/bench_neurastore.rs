@@ -124,6 +124,15 @@ fn main() {
     // HISTORY.md's scale-testing section.
     let max_visits: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(20_000);
     let brute_force_threshold: usize = args.get(6).and_then(|s| s.parse().ok()).unwrap_or(3_000);
+    // Arg 7: pass the literal word "partition" to partition the index on
+    // the "category" field (PARTITIONING_DESIGN.md). Off by default.
+    let use_partition = args.get(7).map(|s| s == "partition").unwrap_or(false);
+    // Arg 9 (optional, "m:ef_construction", e.g. 16:128): HNSW parameters for
+    // the partition sub-graphs only.
+    let partition_hnsw: Option<(usize, usize)> = args.get(9).and_then(|s| {
+        let mut it = s.split(':');
+        Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+    });
 
     let dir = Path::new(&data_dir);
     // The file prefix matches the directory's own basename -- this is
@@ -192,6 +201,14 @@ fn main() {
 
     println!("Building HNSW index from the initial {}%...", ((split as f64 / base.len() as f64) * 100.0).round());
     let build_start = Instant::now();
+    if use_partition {
+        engine.set_partition_key("category", cardinality.max(16));
+        println!("Partitioning ENABLED on field 'category' (cap {})", cardinality.max(16));
+        if let Some((m, efc)) = partition_hnsw {
+            engine.set_partition_hnsw(m, efc);
+            println!("Partition sub-graph params: m={m}, ef_construction={efc}");
+        }
+    }
     engine.build_index_with_params(HnswParams { m: 16, m_max0: 32, ef_construction: 64, metric: DistanceMetric::L2 }, 42);
     let build_elapsed = build_start.elapsed().as_secs_f64();
     println!("NeuraStore HNSW build time: {build_elapsed:.2}s");
@@ -327,6 +344,77 @@ fn main() {
         println!("Filter tax is not yet beating the baseline -- investigate before claiming this as a win.");
     }
 
+    // --- Filtered recall: is the filtered path actually CORRECT at this
+    // scale, not just fast? Exact ground truth by brute force over the
+    // records that carry the queried category (record id i has category
+    // i % cardinality), compared to what the engine returned. Run on a
+    // sample, outside every timed section.
+    let filtered_sample = 200.min(queries.len());
+    let filtered_truth: Vec<std::collections::HashSet<u64>> = queries
+        .iter()
+        .take(filtered_sample)
+        .enumerate()
+        .map(|(i, q)| {
+            let cat_idx = i % categories.len();
+            let mut scored: Vec<(f32, u64)> = (0..base.len())
+                .filter(|id| id % categories.len() == cat_idx)
+                .map(|id| {
+                    let d: f32 = base[id].iter().zip(q.iter()).map(|(a, b)| (a - b) * (a - b)).sum();
+                    (d, id as u64)
+                })
+                .collect();
+            scored.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            scored.iter().take(k).map(|(_, id)| *id).collect()
+        })
+        .collect();
+    let filtered_recall_at = |ef: usize| -> f64 {
+        let mut total = 0.0f64;
+        for (i, q) in queries.iter().take(filtered_sample).enumerate() {
+            let cat_idx = i % categories.len();
+            let got = engine
+                .search_knn_filtered_with_max_visits_and_threshold(q, k, ef, "category", &FilterOp::Eq(MetadataValue::String(categories[cat_idx].clone())), max_visits, brute_force_threshold)
+                .unwrap_or_default();
+            let hits = got.iter().take(k).filter(|(id, _)| filtered_truth[i].contains(id)).count();
+            total += hits as f64 / filtered_truth[i].len().max(1) as f64;
+        }
+        total / filtered_sample as f64
+    };
+    println!("\nFiltered recall@{k} vs exact filtered ground truth ({filtered_sample} sampled queries, ef_search={ef_search}): {:.3}", filtered_recall_at(ef_search));
+
+    // --- Optional ef_search sweep (arg 8, comma-separated, e.g. 40,100,200)
+    // on the SAME built index: the filtered path trades recall for latency
+    // differently with and without partitioning (predicate traversal visits
+    // ~4x more nodes at the same nominal ef), so comparing the two at one
+    // ef_search is not apples-to-apples. A sweep gives a recall-vs-latency
+    // curve per configuration without paying for another hour-long build.
+    if let Some(list) = args.get(8) {
+        println!("\n--- ef_search sweep (same index; 1000 queries timed per cell, {filtered_sample} for recall) ---");
+        println!("{:>10} {:>16} {:>18} {:>18}", "ef_search", "filtered p50 ms", "unfiltered p50 ms", "filtered recall@k");
+        for ef in list.split(',').filter_map(|x| x.trim().parse::<usize>().ok()) {
+            let n = 1000.min(queries.len());
+            // Separate passes (filtered, then unfiltered), same as the main
+            // timed section: interleaving them alternates between the
+            // partition graphs and the global graph on every query, which
+            // thrashes the cache and penalised partitioning in the first sweep.
+            let mut fl = Vec::with_capacity(n);
+            let mut ul = Vec::with_capacity(n);
+            for (i, q) in queries.iter().take(n).enumerate() {
+                let cat = &categories[i % categories.len()];
+                let t = Instant::now();
+                engine.search_knn_filtered_with_max_visits_and_threshold(q, k, ef, "category", &FilterOp::Eq(MetadataValue::String(cat.clone())), max_visits, brute_force_threshold);
+                fl.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            for q in queries.iter().take(n) {
+                let t = Instant::now();
+                engine.search_knn(q, k, ef);
+                ul.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            fl.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            ul.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!("{:>10} {:>16.3} {:>18.3} {:>18.3}", ef, percentile(&fl, 50.0), percentile(&ul, 50.0), filtered_recall_at(ef));
+        }
+    }
+
     // --- Structural diagnostic: how much of the graph does a filtered
     // query actually visit, and how much of that is wasted on
     // non-matching nodes? Run as a SEPARATE pass, after the timed
@@ -361,7 +449,7 @@ fn main() {
         }
     }
     if brute_force_path_count > 0 {
-        println!("{brute_force_path_count} of {} queries took the brute-force fast path (stats not meaningful there, excluded below)", queries.len());
+        println!("{brute_force_path_count} of {} queries skipped graph traversal (brute force or partition routing; no visit stats there, excluded below)", queries.len());
     }
     if !visited_samples.is_empty() {
         visited_samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
